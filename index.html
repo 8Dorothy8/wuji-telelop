@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quest Hand Tracking</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 2rem; }
+  button { font-size: 1.5rem; padding: 1rem 2rem; border-radius: .5rem; border: 0; cursor: pointer; }
+  label { display: block; margin: 1.5rem 0; font-size: 1.2rem; }
+  #status { margin-top: 1rem; color: #aaa; }
+</style>
+<script type="importmap">
+  { "imports": { "three": "./lib/three.module.js" } }
+</script>
+</head>
+<body>
+<h1>Hand tracking</h1>
+<p>Put the controllers down, then press Start. Pinch thumb and index finger to turn that hand's joints red.</p>
+<label><input type="checkbox" id="record" checked> Send joint positions to the PC (saved as CSV)</label>
+<button id="start">Start</button>
+<div id="status">Checking WebXR support…</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const JOINTS = [
+  'wrist',
+  'thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip',
+  'index-finger-metacarpal','index-finger-phalanx-proximal','index-finger-phalanx-intermediate','index-finger-phalanx-distal','index-finger-tip',
+  'middle-finger-metacarpal','middle-finger-phalanx-proximal','middle-finger-phalanx-intermediate','middle-finger-phalanx-distal','middle-finger-tip',
+  'ring-finger-metacarpal','ring-finger-phalanx-proximal','ring-finger-phalanx-intermediate','ring-finger-phalanx-distal','ring-finger-tip',
+  'pinky-finger-metacarpal','pinky-finger-phalanx-proximal','pinky-finger-phalanx-intermediate','pinky-finger-phalanx-distal','pinky-finger-tip',
+];
+const PINCH_M = 0.02; // thumb tip to index tip under 2 cm = pinch
+
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const recordBox = document.getElementById('record');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, 1, 0.01, 20);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 3));
+
+// One small sphere per joint per hand.
+const geo = new THREE.SphereGeometry(1, 12, 8);
+const colors = { left: 0x33aaff, right: 0x33ff88 };
+const spheres = {};
+for (const hand of ['left', 'right']) {
+  spheres[hand] = JOINTS.map(() => {
+    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: colors[hand] }));
+    m.visible = false;
+    scene.add(m);
+    return m;
+  });
+}
+
+let mode = null;
+if (!navigator.xr) {
+  statusEl.textContent = 'WebXR not available. Open this page in the Quest browser over https:// or http://localhost.';
+  startBtn.disabled = true;
+} else {
+  for (const m of ['immersive-ar', 'immersive-vr']) {
+    if (await navigator.xr.isSessionSupported(m)) { mode = m; break; }
+  }
+  statusEl.textContent = mode ? `Ready (${mode === 'immersive-ar' ? 'passthrough' : 'VR'} mode).` : 'Immersive WebXR not supported here.';
+  startBtn.disabled = !mode;
+}
+
+startBtn.onclick = async () => {
+  const session = await navigator.xr.requestSession(mode, {
+    requiredFeatures: ['hand-tracking'],
+    optionalFeatures: ['local-floor'],
+  });
+  session.addEventListener('end', () => { flush(); statusEl.textContent = 'Session ended.'; });
+  await renderer.xr.setSession(session);
+};
+
+// Batch rows and POST them to server.py twice a second.
+let buffer = [];
+function flush() {
+  if (!buffer.length) return;
+  const rows = buffer; buffer = [];
+  fetch('/log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows) })
+    .catch(() => {});
+}
+setInterval(flush, 500);
+
+const r = (v) => Math.round(v * 1e5) / 1e5;
+const tmp = new THREE.Vector3();
+
+// Live stream: the latest 25 joint poses of each fully tracked hand, ~30 times a second.
+//   default:          HTTP POSTs to /hand on this server (teleop.py's built-in receiver)
+//   address + "?ros": ROS 2 topics /quest/left_hand and /quest/right_hand
+//                     (geometry_msgs/msg/PoseArray, joints in JOINTS order), published through
+//                     rosbridge's WebSocket on port 9090 of this same PC.
+// A frame is skipped while the previous one is still on its way, so delays never pile up.
+const USE_ROS = new URLSearchParams(location.search).has('ros');
+const ROSBRIDGE_URL = `wss://${location.hostname}:9090`;
+let rosSocket = null;
+
+function connectRos() {
+  rosSocket = new WebSocket(ROSBRIDGE_URL);
+  rosSocket.onopen = () => {
+    for (const hand of ['left', 'right']) {
+      rosSocket.send(JSON.stringify({ op: 'advertise', topic: `/quest/${hand}_hand`, type: 'geometry_msgs/msg/PoseArray' }));
+    }
+    statusEl.textContent += ' Connected to ROS (rosbridge).';
+  };
+  rosSocket.onclose = () => {
+    statusEl.textContent = `Not connected to rosbridge at ${ROSBRIDGE_URL}. Is it running? Retrying…`;
+    setTimeout(connectRos, 2000);
+  };
+}
+if (USE_ROS) connectRos();
+
+function rosPublish(time, live) {
+  if (!rosSocket || rosSocket.readyState !== WebSocket.OPEN || rosSocket.bufferedAmount > 0) return;
+  const now = Date.now();
+  const stamp = { sec: Math.floor(now / 1000), nanosec: (now % 1000) * 1e6 };
+  for (const [hand, poses] of Object.entries(live)) {
+    const msg = {
+      header: { stamp, frame_id: 'quest_floor' },
+      poses: poses.map((ps) => {
+        const p = ps.transform.position, q = ps.transform.orientation;
+        return { position: { x: p.x, y: p.y, z: p.z }, orientation: { x: q.x, y: q.y, z: q.z, w: q.w } };
+      }),
+    };
+    rosSocket.send(JSON.stringify({ op: 'publish', topic: `/quest/${hand}_hand`, msg }));
+  }
+}
+
+let liveInFlight = false, liveLast = 0;
+function sendLive(time, live) {
+  if (time - liveLast < 33 || !Object.keys(live).length) return;
+  if (USE_ROS) { liveLast = time; rosPublish(time, live); return; }
+  if (liveInFlight) return;
+  liveInFlight = true; liveLast = time;
+  const flat = {};
+  for (const [hand, poses] of Object.entries(live)) {
+    flat[hand] = poses.flatMap((ps) => { const p = ps.transform.position; return [r(p.x), r(p.y), r(p.z)]; });
+  }
+  fetch('/hand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(flat) })
+    .catch(() => {}).finally(() => { liveInFlight = false; });
+}
+
+renderer.setAnimationLoop((time, frame) => {
+  for (const h of ['left', 'right']) for (const s of spheres[h]) s.visible = false;
+  if (frame) {
+    const ref = renderer.xr.getReferenceSpace();
+    const live = {};
+    for (const src of frame.session.inputSources) {
+      if (!src.hand || !spheres[src.handedness]) continue;
+      const meshes = spheres[src.handedness];
+      const poses = JOINTS.map((name) => frame.getJointPose(src.hand.get(name), ref));
+      if (poses.every(Boolean)) live[src.handedness] = poses;
+      // Pinch check
+      const thumb = poses[4], index = poses[9];
+      let pinching = false;
+      if (thumb && index) {
+        const a = thumb.transform.position, b = index.transform.position;
+        pinching = tmp.set(a.x - b.x, a.y - b.y, a.z - b.z).length() < PINCH_M;
+      }
+      poses.forEach((pose, i) => {
+        if (!pose) return;
+        const p = pose.transform.position, q = pose.transform.orientation;
+        const m = meshes[i];
+        m.visible = true;
+        m.position.set(p.x, p.y, p.z);
+        m.scale.setScalar(pose.radius ?? 0.008);
+        m.material.color.setHex(pinching ? 0xff3333 : colors[src.handedness]);
+        if (recordBox.checked) {
+          buffer.push({ t_ms: r(time), hand: src.handedness, joint: JOINTS[i],
+            x: r(p.x), y: r(p.y), z: r(p.z), qx: r(q.x), qy: r(q.y), qz: r(q.z), qw: r(q.w),
+            radius: r(pose.radius ?? 0) });
+        }
+      });
+    }
+    sendLive(time, live);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
