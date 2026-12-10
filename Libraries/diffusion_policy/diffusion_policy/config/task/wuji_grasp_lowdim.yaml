@@ -1,0 +1,26 @@
+name: wuji_grasp_lowdim
+
+# Wuji Hand 2 "hold my hand": when a human hand touches it, wrap the fingers around it (interlaced), hold, release.
+# Demos are live teleop demonstrations (Quest hand tracking -> Wuji), 30 Hz. See the dataset class for the zarr keys.
+# obs = obs_keys concatenated: touch_level (20, touch in units of resting noise, log scale) + grip_time (1, how long
+# it has been holding) = 21. touch_level, not effort_delta: on effort_delta's min/max scale a light touch was a few %
+# of the range and the first policy ignored a real touch ~3x lighter than in the demos (2026-12-10).
+# Add effort_delta / joint_pos / joint_effort (20 each) to experiment, and update obs_dim to match.
+obs_keys: [touch_level, grip_time]
+obs_dim: 21
+action_dim: 20      # joint targets, SDK order: thumb (cmc_flex, cmc_abd, mcp, ip), index..pinky (mcp_flex, mcp_abd, pip, dip)
+keypoint_dim: 1     # unused (the lowdim workspace config references it)
+
+env_runner:
+  _target_: diffusion_policy.env_runner.wuji_grasp_lowdim_runner.WujiGraspLowdimRunner
+
+dataset:
+  _target_: diffusion_policy.dataset.wuji_grasp_lowdim_dataset.WujiGraspLowdimDataset
+  zarr_path: data/wuji_grasp/wuji_grasp_replay.zarr
+  obs_keys: ${task.obs_keys}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  seed: 42
+  val_ratio: 0.1
+  max_train_episodes: null

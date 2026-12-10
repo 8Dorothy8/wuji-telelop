@@ -1,7 +1,10 @@
 # private TLS key and cert (regenerate with openssl; never publish)
 key.pem
 cert.pem
-# large recordings (~290 MB); keep locally or use Git LFS
+# large recordings; keep locally or use Git LFS
 recordings/
 __pycache__/
 *.pyc
+*.egg-info/
+# editor settings
+.vscode/

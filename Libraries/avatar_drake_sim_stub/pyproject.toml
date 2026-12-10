@@ -1,0 +1,11 @@
+[project]
+name = "avatar_drake_sim"
+version = "0.0.0+placeholder"
+description = "Placeholder so diffusion_policy imports without the lab's Drake simulator"
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["avatar_drake_sim*"]
